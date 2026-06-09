@@ -1,0 +1,6 @@
+roblox map/
+*.log
+*.tmp
+*.user
+bin/
+obj/

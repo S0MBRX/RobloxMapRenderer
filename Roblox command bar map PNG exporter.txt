@@ -1,0 +1,365 @@
+local HttpService = game:GetService("HttpService")
+
+local HALF_SIZE = 25000
+local FINE_GRID_STEP = 2
+local RAY_START_HEIGHT = 2000
+local RAY_DISTANCE = 2005
+local OCEAN_COLOR = Color3.fromRGB(52, 104, 180)
+local YIELD_EVERY = 250
+
+local TARGET_ASPECT_RATIO = 2
+local MAX_ASPECT_RATIO = 3
+local POST_CHUNK_SIZE = 700000
+
+local Ocean = workspace:FindFirstChild("Ocean")
+local DestroyFolder = workspace:FindFirstChild("DESTROY")
+local Terrain = workspace:FindFirstChildOfClass("Terrain")
+local MapPointsFolder = workspace:FindFirstChild("MapPoints")
+
+local IgnoreList = {}
+if Ocean then table.insert(IgnoreList, Ocean) end
+if DestroyFolder then table.insert(IgnoreList, DestroyFolder) end
+if MapPointsFolder then table.insert(IgnoreList, MapPointsFolder) end
+
+local RayParams = RaycastParams.new()
+RayParams.FilterType = Enum.RaycastFilterType.Exclude
+RayParams.FilterDescendantsInstances = IgnoreList
+RayParams.IgnoreWater = true
+
+local function WorldToMapScale(WorldX, WorldZ)
+	local TotalSize = HALF_SIZE * 2
+	return (WorldX + HALF_SIZE) / TotalSize, (WorldZ + HALF_SIZE) / TotalSize
+end
+
+local function GetHitColor(Result)
+	if not Result or not Result.Instance then
+		return OCEAN_COLOR
+	end
+
+	if Result.Instance:IsA("Terrain") and Terrain then
+		return Terrain:GetMaterialColor(Result.Material)
+	end
+
+	if Result.Instance:IsA("BasePart") then
+		return Result.Instance.Color
+	end
+
+	return OCEAN_COLOR
+end
+
+local function ColorKey(Color)
+	return string.format(
+		"%d_%d_%d",
+		math.round(Color.R * 255),
+		math.round(Color.G * 255),
+		math.round(Color.B * 255)
+	)
+end
+
+local function AddLocalRect(Rects, RegionLeftX, RegionTopZ, RegionWidth, RegionHeight, WorldLeftX, WorldTopZ, WorldWidth, WorldHeight, CellColor)
+	table.insert(Rects, {
+		x = (WorldLeftX - RegionLeftX) / RegionWidth,
+		y = (WorldTopZ - RegionTopZ) / RegionHeight,
+		w = WorldWidth / RegionWidth,
+		h = WorldHeight / RegionHeight,
+		r = math.round(CellColor.R * 255),
+		g = math.round(CellColor.G * 255),
+		b = math.round(CellColor.B * 255),
+	})
+end
+
+local function BuildMapPointOverlay(MapPoint)
+	local RadiusValue = MapPoint:FindFirstChild("Radius")
+	if not RadiusValue then
+		return nil, 0, 0
+	end
+
+	local Radius = RadiusValue.Value
+	local Center = MapPoint.Position
+
+	local StartX = math.floor((Center.X - Radius) / FINE_GRID_STEP) * FINE_GRID_STEP
+	local EndX = math.ceil((Center.X + Radius) / FINE_GRID_STEP) * FINE_GRID_STEP
+	local StartZ = math.floor((Center.Z - Radius) / FINE_GRID_STEP) * FINE_GRID_STEP
+	local EndZ = math.ceil((Center.Z + Radius) / FINE_GRID_STEP) * FINE_GRID_STEP
+
+	local XCount = math.floor((EndX - StartX) / FINE_GRID_STEP) + 1
+	local ZCount = math.floor((EndZ - StartZ) / FINE_GRID_STEP) + 1
+
+	local RegionLeftX = StartX - (FINE_GRID_STEP * 0.5)
+	local RegionTopZ = StartZ - (FINE_GRID_STEP * 0.5)
+	local RegionWidth = XCount * FINE_GRID_STEP
+	local RegionHeight = ZCount * FINE_GRID_STEP
+
+	local Cells = {}
+	local Claimed = {}
+	local Rects = {}
+	local SampleCount = 0
+	local RawCellCount = 0
+	local RectCount = 0
+	local LastScanPercent = -1
+
+	print("Scanning MapPoint:", MapPoint:GetFullName(), "rows:", ZCount, "columns:", XCount)
+
+	for zIndex = 1, ZCount do
+		local ScanPercent = math.floor((zIndex / ZCount) * 100)
+		if ScanPercent >= LastScanPercent + 10 or ScanPercent == 100 then
+			LastScanPercent = ScanPercent
+			print("Scan progress:", ScanPercent .. "%", "raw cells:", RawCellCount)
+		end
+
+		Cells[zIndex] = {}
+		Claimed[zIndex] = {}
+
+		local WorldZ = StartZ + ((zIndex - 1) * FINE_GRID_STEP)
+
+		for xIndex = 1, XCount do
+			local WorldX = StartX + ((xIndex - 1) * FINE_GRID_STEP)
+			local DX = WorldX - Center.X
+			local DZ = WorldZ - Center.Z
+
+			if (DX * DX) + (DZ * DZ) <= (Radius * Radius) then
+				local Origin = Vector3.new(WorldX, RAY_START_HEIGHT, WorldZ)
+				local Direction = Vector3.new(0, -RAY_DISTANCE, 0)
+				local Result = workspace:Raycast(Origin, Direction, RayParams)
+				local CellColor = GetHitColor(Result)
+
+				if CellColor ~= OCEAN_COLOR then
+					Cells[zIndex][xIndex] = CellColor
+					RawCellCount += 1
+				end
+			end
+
+			SampleCount += 1
+			if SampleCount % YIELD_EVERY == 0 then
+				task.wait()
+			end
+		end
+
+		task.wait()
+	end
+
+	print("Compressing MapPoint:", MapPoint:GetFullName())
+
+	local function GetMaxWidthFrom(xStart, zStart, wantedKey)
+		local Width = 0
+
+		for x = xStart, XCount do
+			local CellColor = Cells[zStart][x]
+			if not CellColor or Claimed[zStart][x] or ColorKey(CellColor) ~= wantedKey then
+				break
+			end
+			Width += 1
+		end
+
+		return Width
+	end
+
+	local LastCompressPercent = -1
+
+	for zIndex = 1, ZCount do
+		local CompressPercent = math.floor((zIndex / ZCount) * 100)
+		if CompressPercent >= LastCompressPercent + 10 or CompressPercent == 100 then
+			LastCompressPercent = CompressPercent
+			print("Compression progress:", CompressPercent .. "%", "rects:", RectCount)
+		end
+
+		for xIndex = 1, XCount do
+			local CellColor = Cells[zIndex][xIndex]
+
+			if CellColor and not Claimed[zIndex][xIndex] then
+				local WantedKey = ColorKey(CellColor)
+				local MaxWidth = GetMaxWidthFrom(xIndex, zIndex, WantedKey)
+
+				local BestWidth = 1
+				local BestHeight = 1
+				local BestScore = -math.huge
+				local CurrentMinWidth = MaxWidth
+
+				for testZ = zIndex, ZCount do
+					local Height = testZ - zIndex + 1
+
+					if not Cells[testZ][xIndex] or Claimed[testZ][xIndex] or ColorKey(Cells[testZ][xIndex]) ~= WantedKey then
+						break
+					end
+
+					local RowWidth = 0
+					for testX = xIndex, xIndex + CurrentMinWidth - 1 do
+						local RowCell = Cells[testZ][testX]
+						if not RowCell or Claimed[testZ][testX] or ColorKey(RowCell) ~= WantedKey then
+							break
+						end
+						RowWidth += 1
+					end
+
+					CurrentMinWidth = math.min(CurrentMinWidth, RowWidth)
+					if CurrentMinWidth <= 0 then
+						break
+					end
+
+					local PreferredWidth = math.min(CurrentMinWidth, math.max(1, math.floor((Height * TARGET_ASPECT_RATIO) + 0.5)))
+					local Aspect = math.max(PreferredWidth / Height, Height / PreferredWidth)
+
+					if Aspect <= MAX_ASPECT_RATIO then
+						local Area = PreferredWidth * Height
+						local SquarenessPenalty = math.abs((PreferredWidth / Height) - 1)
+						local Score = Area - (SquarenessPenalty * Height)
+
+						if Score > BestScore then
+							BestScore = Score
+							BestWidth = PreferredWidth
+							BestHeight = Height
+						end
+					end
+
+					local FullAspect = math.max(CurrentMinWidth / Height, Height / CurrentMinWidth)
+					if FullAspect <= MAX_ASPECT_RATIO then
+						local Area = CurrentMinWidth * Height
+						local SquarenessPenalty = math.abs((CurrentMinWidth / Height) - 1)
+						local Score = Area - (SquarenessPenalty * Height)
+
+						if Score > BestScore then
+							BestScore = Score
+							BestWidth = CurrentMinWidth
+							BestHeight = Height
+						end
+					end
+				end
+
+				for claimZ = zIndex, zIndex + BestHeight - 1 do
+					for claimX = xIndex, xIndex + BestWidth - 1 do
+						Claimed[claimZ][claimX] = true
+					end
+				end
+
+				local WorldLeftX = StartX + ((xIndex - 1) * FINE_GRID_STEP) - (FINE_GRID_STEP * 0.5)
+				local WorldTopZ = StartZ + ((zIndex - 1) * FINE_GRID_STEP) - (FINE_GRID_STEP * 0.5)
+				local WorldWidth = BestWidth * FINE_GRID_STEP
+				local WorldHeight = BestHeight * FINE_GRID_STEP
+
+				AddLocalRect(Rects, RegionLeftX, RegionTopZ, RegionWidth, RegionHeight, WorldLeftX, WorldTopZ, WorldWidth, WorldHeight, CellColor)
+
+				RectCount += 1
+				if RectCount % YIELD_EVERY == 0 then
+					task.wait()
+				end
+			end
+		end
+	end
+
+	local ScaleX, ScaleZ = WorldToMapScale(RegionLeftX, RegionTopZ)
+	local TotalSize = HALF_SIZE * 2
+
+	local Overlay = {
+		name = MapPoint.Name,
+		x = ScaleX,
+		y = ScaleZ,
+		w = RegionWidth / TotalSize,
+		h = RegionHeight / TotalSize,
+		pixelWidth = math.max(1, math.floor((RegionWidth / FINE_GRID_STEP) + 0.5)),
+		pixelHeight = math.max(1, math.floor((RegionHeight / FINE_GRID_STEP) + 0.5)),
+		rects = Rects,
+	}
+
+	return Overlay, RawCellCount, RectCount
+end
+
+local function GetMapPoints()
+	local MapPoints = {}
+
+	if not MapPointsFolder then
+		warn("No workspace.MapPoints folder found.")
+		return MapPoints
+	end
+
+	for _, Descendant in ipairs(MapPointsFolder:GetDescendants()) do
+		if Descendant:IsA("BasePart") and Descendant:FindFirstChild("Radius") then
+			table.insert(MapPoints, Descendant)
+		end
+	end
+
+	table.sort(MapPoints, function(A, B)
+		return A:GetFullName() < B:GetFullName()
+	end)
+
+	return MapPoints
+end
+
+local function UploadPayload(Payload)
+	local Json = HttpService:JSONEncode(Payload)
+	local TotalChunks = math.ceil(#Json / POST_CHUNK_SIZE)
+
+	print("Export JSON size:", #Json, "bytes")
+	print("Uploading chunks:", TotalChunks)
+
+	local UploadId = HttpService:PostAsync(
+		"http://127.0.0.1:38517/begin",
+		"{}",
+		Enum.HttpContentType.ApplicationJson
+	):match("^%s*(.-)%s*$")
+
+	for ChunkIndex = 1, TotalChunks do
+		local StartIndex = ((ChunkIndex - 1) * POST_CHUNK_SIZE) + 1
+		local ChunkData = string.sub(Json, StartIndex, StartIndex + POST_CHUNK_SIZE - 1)
+
+		HttpService:PostAsync(
+			"http://127.0.0.1:38517/chunk",
+			HttpService:JSONEncode({
+				id = UploadId,
+				index = ChunkIndex,
+				total = TotalChunks,
+				data = ChunkData,
+			}),
+			Enum.HttpContentType.ApplicationJson
+		)
+
+		print("Uploaded chunk", ChunkIndex .. "/" .. TotalChunks)
+		task.wait()
+	end
+
+	return HttpService:PostAsync(
+		"http://127.0.0.1:38517/finish",
+		HttpService:JSONEncode({ id = UploadId }),
+		Enum.HttpContentType.ApplicationJson
+	)
+end
+
+local function BuildMapPointPngs()
+	local TotalRawCells = 0
+	local TotalRects = 0
+	local Overlays = {}
+	local MapPoints = GetMapPoints()
+
+	print("Found MapPoints:", #MapPoints)
+
+	for Index, MapPoint in ipairs(MapPoints) do
+		print("Building MapPoint", Index .. "/" .. #MapPoints, MapPoint:GetFullName())
+		local Overlay, RawCells, RectCount = BuildMapPointOverlay(MapPoint)
+		if Overlay then
+			table.insert(Overlays, Overlay)
+			TotalRawCells += RawCells
+			TotalRects += RectCount
+			print("Finished MapPoint", Index .. "/" .. #MapPoints, "raw cells:", RawCells, "rects:", RectCount, "image:", Overlay.pixelWidth .. "x" .. Overlay.pixelHeight)
+		end
+	end
+
+	local Payload = {
+		width = math.max(1, math.floor(((HALF_SIZE * 2) / FINE_GRID_STEP) + 0.5)),
+		height = math.max(1, math.floor(((HALF_SIZE * 2) / FINE_GRID_STEP) + 0.5)),
+		background = {
+			r = math.round(OCEAN_COLOR.R * 255),
+			g = math.round(OCEAN_COLOR.G * 255),
+			b = math.round(OCEAN_COLOR.B * 255),
+		},
+		islands = Overlays,
+	}
+
+	local Response = UploadPayload(Payload)
+
+	print(Response)
+	print("Overlay PNG export complete.")
+	print("MapPoints exported:", #Overlays)
+	print("Cells before compression:", TotalRawCells)
+	print("Rects after compression:", TotalRects)
+end
+
+BuildMapPointPngs()
